@@ -40,21 +40,25 @@ class LooperTests(unittest.TestCase):
 
         result = looper.run_benchmark(benchmark, cwd)
 
-        self.assertEqual(result, 12.5)
+        self.assertEqual(result.kind, "number")
+        self.assertEqual(result.value, 12.5)
 
-    def test_run_benchmark_rejects_non_numeric_output(self) -> None:
+    def test_run_benchmark_returns_error_for_non_numeric_output(self) -> None:
         cwd = self.make_tempdir()
         benchmark = self.write_file(cwd, "bench.py", "print('slow')\n")
 
-        with self.assertRaises(looper.LoopError):
-            looper.run_benchmark(benchmark, cwd)
+        result = looper.run_benchmark(benchmark, cwd)
 
-    def test_run_benchmark_rejects_non_zero_exit(self) -> None:
+        self.assertEqual(result.kind, "error")
+        self.assertEqual(result.error, "slow")
+
+    def test_run_benchmark_returns_error_for_non_zero_exit(self) -> None:
         cwd = self.make_tempdir()
         benchmark = self.write_file(cwd, "bench.sh", "echo 12\nexit 4\n")
 
-        with self.assertRaises(looper.LoopError):
-            looper.run_benchmark(benchmark, cwd)
+        result = looper.run_benchmark(benchmark, cwd)
+
+        self.assertEqual(result.kind, "error")
 
     def test_load_prompt_text_reads_markdown_file(self) -> None:
         cwd = self.make_tempdir()
@@ -102,7 +106,7 @@ class LooperTests(unittest.TestCase):
             looper.run_loop(
                 config,
                 cwd,
-                benchmark_executor=lambda path, workdir, logger: 1.0,
+                benchmark_executor=lambda path, workdir, logger: looper.BenchmarkResult("number", 1.0),
                 agent_executor=lambda agent, prompt, workdir, session, logger: looper.AgentResult("session", "Summary."),
                 commit_executor=lambda workdir, summary, excluded, logger: "sha",
                 logger=lambda message: None,
@@ -120,11 +124,17 @@ class LooperTests(unittest.TestCase):
             session=None,
         )
 
-        benchmark_values = deque([10.0, 12.0, 8.0])
+        benchmark_values = deque(
+            [
+                looper.BenchmarkResult("number", 10.0),
+                looper.BenchmarkResult("number", 12.0),
+                looper.BenchmarkResult("number", 8.0),
+            ]
+        )
         seen_sessions: list[str | None] = []
         prompts: list[str] = []
 
-        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> float:
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> looper.BenchmarkResult:
             return benchmark_values.popleft()
 
         def fake_agent(
@@ -157,6 +167,7 @@ class LooperTests(unittest.TestCase):
         failures = json.loads((cwd / looper.FAILURE_FILE).read_text(encoding="utf-8"))
         self.assertEqual([record["status"] for record in successes["records"]], ["baseline", "success"])
         self.assertEqual([record["status"] for record in failures["records"]], ["failure"])
+        self.assertEqual((cwd / "feature.txt").exists(), False)
 
     def test_commit_all_changes_returns_none_when_nothing_is_staged(self) -> None:
         cwd = self.make_git_repo()
@@ -218,9 +229,14 @@ class LooperTests(unittest.TestCase):
             prompt_path=prompt_file,
             session=None,
         )
-        benchmark_values = deque([10.0, 8.0])
+        benchmark_values = deque(
+            [
+                looper.BenchmarkResult("number", 10.0),
+                looper.BenchmarkResult("number", 8.0),
+            ]
+        )
 
-        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> float:
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> looper.BenchmarkResult:
             return benchmark_values.popleft()
 
         def fake_agent(
@@ -262,6 +278,105 @@ class LooperTests(unittest.TestCase):
         self.assertEqual(success_record["commit_sha"], head)
         self.assertEqual(committed_files, ["feature.txt"])
 
+    def test_run_loop_reverts_non_improving_changes(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        self.write_file(cwd, "feature.txt", "base\n")
+        subprocess.run(["git", "add", "feature.txt"], cwd=cwd, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=cwd, check=True, capture_output=True, text=True)
+        config = looper.LoopConfig(
+            agent="codex",
+            benchmark=benchmark,
+            iter_count=1,
+            prompt_text="Make it faster.",
+            prompt_path=None,
+            session=None,
+        )
+        benchmark_values = deque(
+            [
+                looper.BenchmarkResult("number", 10.0),
+                looper.BenchmarkResult("number", 12.0),
+            ]
+        )
+
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> looper.BenchmarkResult:
+            return benchmark_values.popleft()
+
+        def fake_agent(
+            agent: str,
+            prompt: str,
+            workdir: Path,
+            session: str | None,
+            logger: looper.Logger,
+        ) -> looper.AgentResult:
+            self.write_file(workdir, "feature.txt", "changed\n")
+            self.write_file(workdir, "scratch.txt", "temporary\n")
+            return looper.AgentResult("session-1", "Changed the file. It did not help.")
+
+        summary = looper.run_loop(
+            config,
+            cwd,
+            benchmark_executor=fake_benchmark,
+            agent_executor=fake_agent,
+            logger=lambda message: None,
+        )
+
+        self.assertEqual(summary.success_count, 0)
+        self.assertEqual(summary.failure_count, 1)
+        self.assertEqual((cwd / "feature.txt").read_text(encoding="utf-8"), "base\n")
+        self.assertFalse((cwd / "scratch.txt").exists())
+
+    def test_run_loop_retries_benchmark_errors_without_counting_extra_attempts(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        config = looper.LoopConfig(
+            agent="codex",
+            benchmark=benchmark,
+            iter_count=1,
+            prompt_text="Make it faster.",
+            prompt_path=None,
+            session=None,
+        )
+        benchmark_values = deque(
+            [
+                looper.BenchmarkResult("number", 10.0),
+                looper.BenchmarkResult("error", error="missing dependency"),
+                looper.BenchmarkResult("number", 8.0),
+            ]
+        )
+        prompts: list[str] = []
+
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> looper.BenchmarkResult:
+            return benchmark_values.popleft()
+
+        def fake_agent(
+            agent: str,
+            prompt: str,
+            workdir: Path,
+            session: str | None,
+            logger: looper.Logger,
+        ) -> looper.AgentResult:
+            prompts.append(prompt)
+            return looper.AgentResult("session-1", "Optimized the hot path. Reduced the benchmark.")
+
+        summary = looper.run_loop(
+            config,
+            cwd,
+            benchmark_executor=fake_benchmark,
+            agent_executor=fake_agent,
+            commit_executor=lambda workdir, text, excluded, logger: "sha-123",
+            logger=lambda message: None,
+        )
+
+        successes = json.loads((cwd / looper.SUCCESS_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(summary.success_count, 1)
+        self.assertEqual(summary.failure_count, 0)
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("Make it faster.", prompts[1])
+        self.assertIn("missing dependency", prompts[1])
+        self.assertIn(looper.ERROR_OUTPUT_PROMPT, prompts[1])
+        self.assertEqual(successes["records"][-1]["agent_summary"], "Optimized the hot path. Reduced the benchmark.")
+
     def test_run_loop_logs_key_steps(self) -> None:
         cwd = self.make_git_repo()
         benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
@@ -273,11 +388,16 @@ class LooperTests(unittest.TestCase):
             prompt_path=None,
             session=None,
         )
-        benchmark_values = deque([10.0, 8.0])
+        benchmark_values = deque(
+            [
+                looper.BenchmarkResult("number", 10.0),
+                looper.BenchmarkResult("number", 8.0),
+            ]
+        )
         messages: list[str] = []
 
-        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> float:
-            logger(f"fake benchmark returning {benchmark_values[0]}")
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> looper.BenchmarkResult:
+            logger(f"fake benchmark returning {benchmark_values[0].value}")
             return benchmark_values.popleft()
 
         def fake_agent(

@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,10 +22,21 @@ OUTPUT_PROMPT = (
     "Never run tests. When you are done the output should be 2 sentences "
     "where you explain what you have done"
 )
-REPEAT_TEMPLATE = (
+ERROR_OUTPUT_PROMPT = "return `Errors fixed.` when you are done and nothing else"
+INITIAL_RESULT_TEMPLATE = (
     "The result for this attempt is {benchmark_result}. "
     "Let's try the next best solution you have in mind:"
 )
+SUCCESS_RESULT_TEMPLATE = (
+    "The result for this attempt is {benchmark_result} it's {percent}% better! "
+    "Good result. I committed it. Let's try the next best solution you have in mind:"
+)
+FAILURE_RESULT_TEMPLATE = (
+    "The result for this attempt is {benchmark_result} it's {percent}% worse! "
+    "I reverted it. Let's try the next best solution you have in mind:"
+)
+ERROR_RESULT_TEMPLATE = "The result for this attempt is error `{error}`. Make sure you have fixed it"
+MAX_ERROR_FIX_ATTEMPTS = 5
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -46,6 +58,13 @@ class LoopConfig:
 class AgentResult:
     session_id: str | None
     summary: str
+
+
+@dataclass(frozen=True)
+class BenchmarkResult:
+    kind: str
+    value: float | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +95,7 @@ class RunSummary:
 
 
 Logger = Callable[[str], None]
-BenchmarkExecutor = Callable[[Path, Path, Logger], float]
+BenchmarkExecutor = Callable[[Path, Path, Logger], BenchmarkResult]
 AgentExecutor = Callable[[str, str, Path, str | None, Logger], AgentResult]
 CommitExecutor = Callable[[Path, str, set[Path], Logger], str | None]
 
@@ -232,16 +251,23 @@ def has_prior_attempts(success_payload: dict[str, Any], failure_payload: dict[st
     return any(record.get("status") != "baseline" for record in success_records) or bool(failure_records)
 
 
-def build_prompt(prompt_text: str, benchmark_value: float, session_id: str | None) -> str:
+def build_prompt(
+    prompt_text: str,
+    result_feedback: str | None,
+    *,
+    output_prompt: str = OUTPUT_PROMPT,
+    include_main_prompt: bool = True,
+) -> str:
     parts: list[str] = []
-    if session_id:
-        parts.append(REPEAT_TEMPLATE.format(benchmark_result=format_number(benchmark_value)))
-    parts.append(prompt_text.strip())
-    parts.append(OUTPUT_PROMPT)
+    if result_feedback:
+        parts.append(result_feedback)
+    if include_main_prompt:
+        parts.append(prompt_text.strip())
+    parts.append(output_prompt)
     return "\n\n".join(part for part in parts if part)
 
 
-def run_benchmark(benchmark_path: Path, cwd: Path, logger: Logger = default_logger) -> float:
+def run_benchmark(benchmark_path: Path, cwd: Path, logger: Logger = default_logger) -> BenchmarkResult:
     logger(f"Starting benchmark using {benchmark_path}")
     if benchmark_path.suffix == ".py":
         command = ["python3", str(benchmark_path)]
@@ -251,18 +277,22 @@ def run_benchmark(benchmark_path: Path, cwd: Path, logger: Logger = default_logg
         raise LoopError("Benchmark must be a .py or .sh file")
 
     result = run_command(command, cwd, check=False, logger=logger)
-    if result.returncode != 0:
-        raise LoopError(command_error(command, result))
-
     output = result.stdout.strip()
+    error_text = output or result.stderr.strip()
+    if result.returncode != 0:
+        message = error_text or f"benchmark exited with code {result.returncode}"
+        logger(f"Benchmark returned an error: {message}")
+        return BenchmarkResult(kind="error", error=message)
     if not output:
-        raise LoopError("Benchmark did not output a numeric value")
+        logger("Benchmark returned an error: Benchmark did not output a value")
+        return BenchmarkResult(kind="error", error="Benchmark did not output a value")
     try:
         value = float(output)
-    except ValueError as exc:
-        raise LoopError(f"Benchmark output is not numeric: {output}") from exc
+    except ValueError:
+        logger(f"Benchmark returned an error: {output}")
+        return BenchmarkResult(kind="error", error=output)
     logger(f"Benchmark numeric result: {format_number(value)}")
-    return value
+    return BenchmarkResult(kind="number", value=value)
 
 
 def parse_json_lines(text: str) -> list[dict[str, Any]]:
@@ -525,6 +555,33 @@ def compute_delta(current_value: float, reference_value: float) -> tuple[float, 
     return absolute, (absolute / reference_value) * 100.0
 
 
+def build_initial_result_feedback(benchmark_value: float) -> str:
+    return INITIAL_RESULT_TEMPLATE.format(benchmark_result=format_number(benchmark_value))
+
+
+def build_success_result_feedback(current_value: float, reference_value: float) -> str:
+    _, percent = compute_delta(current_value, reference_value)
+    return SUCCESS_RESULT_TEMPLATE.format(
+        benchmark_result=format_number(current_value),
+        percent=format_number(percent),
+    )
+
+
+def build_failure_result_feedback(current_value: float, reference_value: float) -> str:
+    if reference_value == 0:
+        percent = 0.0
+    else:
+        percent = ((current_value - reference_value) / reference_value) * 100.0
+    return FAILURE_RESULT_TEMPLATE.format(
+        benchmark_result=format_number(current_value),
+        percent=format_number(percent),
+    )
+
+
+def build_error_result_feedback(error_text: str) -> str:
+    return ERROR_RESULT_TEMPLATE.format(error=error_text)
+
+
 def build_record(
     *,
     run_id: str,
@@ -532,12 +589,13 @@ def build_record(
     status: str,
     agent: str,
     benchmark_path: Path,
-    benchmark_value: float,
+    benchmark_value: float | None,
+    benchmark_error: str | None,
     session_in: str | None,
     session_out: str | None,
     agent_summary: str | None,
-    delta_abs: float,
-    delta_percent: float,
+    delta_abs: float | None,
+    delta_percent: float | None,
     commit_sha: str | None = None,
 ) -> dict[str, Any]:
     record = {
@@ -547,6 +605,7 @@ def build_record(
         "agent": agent,
         "benchmark_path": str(benchmark_path),
         "benchmark_value": benchmark_value,
+        "benchmark_error": benchmark_error,
         "session_in": session_in,
         "session_out": session_out,
         "agent_summary": agent_summary,
@@ -575,15 +634,55 @@ def as_repo_relative_path(path: Path, cwd: Path) -> str | None:
         return None
 
 
-def build_commit_excluded_paths(cwd: Path, config: LoopConfig) -> set[Path]:
-    excluded = {
+def build_protected_paths(cwd: Path, config: LoopConfig) -> set[Path]:
+    protected = {
         history_path(cwd, SUCCESS_FILE),
         history_path(cwd, FAILURE_FILE),
         config.benchmark,
+        Path(__file__).resolve(),
     }
     if config.prompt_path is not None:
-        excluded.add(config.prompt_path)
-    return {path.resolve() for path in excluded}
+        protected.add(config.prompt_path)
+    return {path.resolve() for path in protected}
+
+
+def repo_has_head(cwd: Path, logger: Logger = default_logger) -> bool:
+    result = run_command(["git", "rev-parse", "--verify", "HEAD"], cwd, check=False, logger=logger)
+    return result.returncode == 0
+
+
+def list_untracked_paths(cwd: Path, logger: Logger = default_logger) -> list[Path]:
+    result = run_command(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd,
+        check=False,
+        logger=logger,
+    )
+    if result.returncode != 0:
+        raise LoopError(command_error(["git", "ls-files", "--others", "--exclude-standard", "-z"], result))
+    return [cwd / path for path in result.stdout.split("\0") if path]
+
+
+def revert_agent_changes(cwd: Path, protected_paths: set[Path], logger: Logger = default_logger) -> None:
+    logger("Reverting non-protected agent changes")
+    command = ["git", "restore", "--source=HEAD", "--staged", "--worktree", "--", "."]
+    for path in sorted(protected_paths, key=lambda candidate: str(candidate)):
+        relative = as_repo_relative_path(path, cwd)
+        if relative:
+            command.append(f":(exclude){relative}")
+    if repo_has_head(cwd, logger=logger):
+        run_command(command, cwd, check=False, logger=logger)
+    else:
+        logger("Repository has no HEAD commit yet; skipping git restore and only cleaning untracked files")
+
+    for path in list_untracked_paths(cwd, logger=logger):
+        if path.resolve() in protected_paths:
+            continue
+        logger(f"Removing untracked path after revert: {path}")
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
 
 
 def commit_all_changes(
@@ -644,6 +743,52 @@ def update_success_commit_sha(
     raise LoopError("Unable to update success record with commit SHA")
 
 
+def resolve_benchmark_after_attempt(
+    *,
+    config: LoopConfig,
+    cwd: Path,
+    attempt_index: int,
+    session_in: str | None,
+    session_out: str | None,
+    attempt_summary: str,
+    attempt_feedback_used: str | None,
+    benchmark_executor: BenchmarkExecutor,
+    agent_executor: AgentExecutor,
+    protected_paths: set[Path],
+    logger: Logger,
+) -> tuple[BenchmarkResult, str | None, str | None, bool]:
+    benchmark_result = benchmark_executor(config.benchmark, cwd, logger=logger)
+    if benchmark_result.kind == "number":
+        return benchmark_result, session_out, attempt_summary, False
+
+    logger(
+        f"Iteration {attempt_index} benchmark returned an error; "
+        f"starting up to {MAX_ERROR_FIX_ATTEMPTS} error-fix retries"
+    )
+    current_session = session_out
+    for fix_attempt in range(1, MAX_ERROR_FIX_ATTEMPTS + 1):
+        if current_session is None:
+            raise LoopError("Unable to run benchmark error fix without an active session")
+        error_prompt = build_prompt(
+            "",
+            build_error_result_feedback(benchmark_result.error or "unknown benchmark error"),
+            output_prompt=ERROR_OUTPUT_PROMPT,
+            include_main_prompt=False,
+        )
+        logger(f"Starting benchmark error-fix attempt {fix_attempt} of {MAX_ERROR_FIX_ATTEMPTS}")
+        fix_result = agent_executor(config.agent, error_prompt, cwd, current_session, logger=logger)
+        current_session = fix_result.session_id or current_session
+        benchmark_result = benchmark_executor(config.benchmark, cwd, logger=logger)
+        if benchmark_result.kind == "number":
+            logger("Benchmark error fix succeeded")
+            return benchmark_result, current_session, attempt_summary, False
+
+    logger("Benchmark error persisted after maximum error-fix retries; reverting attempt")
+    revert_agent_changes(cwd, protected_paths, logger=logger)
+    fallback_summary = attempt_feedback_used
+    return benchmark_result, None, fallback_summary, True
+
+
 def run_loop(
     config: LoopConfig,
     cwd: Path,
@@ -671,7 +816,10 @@ def run_loop(
 
     run_id = uuid.uuid4().hex
     logger(f"Generated run id {run_id}")
-    baseline_value = benchmark_executor(config.benchmark, cwd, logger=logger)
+    baseline_result = benchmark_executor(config.benchmark, cwd, logger=logger)
+    if baseline_result.kind != "number" or baseline_result.value is None:
+        raise LoopError(f"Initial benchmark must be numeric, got error: {baseline_result.error}")
+    baseline_value = baseline_result.value
     baseline_record = build_record(
         run_id=run_id,
         attempt_index=0,
@@ -679,6 +827,7 @@ def run_loop(
         agent=config.agent,
         benchmark_path=config.benchmark,
         benchmark_value=baseline_value,
+        benchmark_error=None,
         session_in=config.session,
         session_out=config.session,
         agent_summary=None,
@@ -689,20 +838,65 @@ def run_loop(
     write_history(success_path, success_payload, logger=logger)
     logger(f"Baseline benchmark recorded: {format_number(baseline_value)}")
 
-    excluded_paths = build_commit_excluded_paths(cwd, config)
+    protected_paths = build_protected_paths(cwd, config)
     active_session_id = config.session
-    last_attempt_benchmark = baseline_value
+    next_attempt_feedback = build_initial_result_feedback(baseline_value) if config.session else None
 
     for attempt_index in range(1, config.iter_count + 1):
         logger(f"Starting iteration {attempt_index} of {config.iter_count}")
-        prompt = build_prompt(config.prompt_text, last_attempt_benchmark, active_session_id)
+        attempt_feedback_used = next_attempt_feedback
+        prompt = build_prompt(config.prompt_text, attempt_feedback_used)
         session_in = active_session_id
         agent_result = agent_executor(config.agent, prompt, cwd, session_in, logger=logger)
         session_out = agent_result.session_id or session_in
         if session_in is None and session_out is None:
             raise LoopError("The first agent run did not return a reusable session id")
 
-        benchmark_value = benchmark_executor(config.benchmark, cwd, logger=logger)
+        benchmark_result, session_out, fallback_feedback, benchmark_error_exhausted = resolve_benchmark_after_attempt(
+            config=config,
+            cwd=cwd,
+            attempt_index=attempt_index,
+            session_in=session_in,
+            session_out=session_out,
+            attempt_summary=agent_result.summary,
+            attempt_feedback_used=attempt_feedback_used,
+            benchmark_executor=benchmark_executor,
+            agent_executor=agent_executor,
+            protected_paths=protected_paths,
+            logger=logger,
+        )
+
+        if benchmark_result.kind != "number" or benchmark_result.value is None:
+            record = build_record(
+                run_id=run_id,
+                attempt_index=attempt_index,
+                status="failure",
+                agent=config.agent,
+                benchmark_path=config.benchmark,
+                benchmark_value=None,
+                benchmark_error=benchmark_result.error,
+                session_in=session_in,
+                session_out=session_out,
+                agent_summary=agent_result.summary,
+                delta_abs=None,
+                delta_percent=None,
+                commit_sha=None,
+            )
+            failure_payload["records"].append(record)
+            write_history(failure_path, failure_payload, logger=logger)
+            logger(
+                "Benchmark error attempt recorded as failure after retries: "
+                f"{benchmark_result.error or 'unknown error'}"
+            )
+            active_session_id = None if benchmark_error_exhausted else session_out
+            next_attempt_feedback = fallback_feedback
+            logger(
+                f"Iteration {attempt_index} complete after benchmark error; "
+                f"active session is {active_session_id or 'none'}"
+            )
+            continue
+
+        benchmark_value = benchmark_result.value
         previous_best = latest_success_value(success_payload, run_id)
         delta_abs, delta_percent = compute_delta(benchmark_value, previous_best)
         improved = benchmark_value < previous_best
@@ -722,6 +916,7 @@ def run_loop(
             agent=config.agent,
             benchmark_path=config.benchmark,
             benchmark_value=benchmark_value,
+            benchmark_error=None,
             session_in=session_in,
             session_out=session_out,
             agent_summary=agent_result.summary,
@@ -734,19 +929,21 @@ def run_loop(
             success_payload["records"].append(record)
             write_history(success_path, success_payload, logger=logger)
             logger("Improved benchmark detected; attempting commit")
-            commit_sha = commit_executor(cwd, agent_result.summary, excluded_paths, logger=logger)
+            commit_sha = commit_executor(cwd, agent_result.summary, protected_paths, logger=logger)
             if commit_sha is not None:
                 update_success_commit_sha(success_payload, success_path, run_id, attempt_index, commit_sha)
                 logger(f"Stored commit SHA on success record: {commit_sha}")
             else:
                 logger("Improvement recorded without commit because no eligible file changes were staged")
+            next_attempt_feedback = build_success_result_feedback(benchmark_value, previous_best)
         else:
+            revert_agent_changes(cwd, protected_paths, logger=logger)
             failure_payload["records"].append(record)
             write_history(failure_path, failure_payload, logger=logger)
             logger("No improvement; recorded failure entry")
+            next_attempt_feedback = build_failure_result_feedback(benchmark_value, previous_best)
 
         active_session_id = session_out
-        last_attempt_benchmark = benchmark_value
         logger(f"Iteration {attempt_index} complete; active session is {active_session_id or 'none'}")
 
     run_successes = [
