@@ -112,7 +112,18 @@ def positive_int(value: str) -> int:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run a benchmark-driven agent loop.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Run a benchmark-driven agent loop.\n\n"
+            "How it works:\n"
+            "1. Run the benchmark once to capture the baseline.\n"
+            "2. Ask the selected agent to improve the project.\n"
+            "3. Run the benchmark again and compare the result.\n"
+            "4. If the result is better, keep it and commit eligible changes.\n"
+            "5. If the result is worse or unchanged, revert non-protected agent changes.\n"
+            "6. If the benchmark returns an error text, ask the agent to fix the error first.\n"
+            "7. Repeat until -iter-count iterations are completed."
+        ),
         epilog=(
             "Benchmark contract: the benchmark must be a .py or .sh file. "
             "On success it should print a single numeric value to stdout, where smaller is better. "
