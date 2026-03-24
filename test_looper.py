@@ -329,6 +329,44 @@ class LooperTests(unittest.TestCase):
 
         self.assertEqual(looper.extract_assistant_summary(payload), "First summary. Second sentence.")
 
+    def test_extract_opencode_summary_from_output_uses_latest_assistant_text(self) -> None:
+        payload = {
+            "messages": [
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [
+                        {"type": "step-start"},
+                        {"type": "tool", "tool": "apply_patch"},
+                        {"type": "step-finish"},
+                    ],
+                },
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [
+                        {"type": "step-start"},
+                        {
+                            "type": "text",
+                            "text": "I updated `result.md` with generated ASCII content sized to stay within the requested 1 to 1000 symbol range. I did not run any tests.",
+                        },
+                        {"type": "step-finish"},
+                    ],
+                },
+            ]
+        }
+        output = '\n'.join(
+            [
+                "noise line",
+                json.dumps(payload, indent=2),
+            ]
+        )
+
+        summary = looper.extract_opencode_summary_from_output(output)
+
+        self.assertEqual(
+            summary,
+            "I updated `result.md` with generated ASCII content sized to stay within the requested 1 to 1000 symbol range. I did not run any tests.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

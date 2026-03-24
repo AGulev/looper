@@ -280,10 +280,11 @@ def parse_json_lines(text: str) -> list[dict[str, Any]]:
     return parsed
 
 
-def find_json_value(text: str) -> Any | None:
+def find_json_values(text: str) -> list[Any]:
     clean = strip_ansi(text)
     lines = clean.splitlines()
     decoder = json.JSONDecoder()
+    values: list[Any] = []
     for index, line in enumerate(lines):
         stripped = line.lstrip()
         if not (stripped.startswith("{") or stripped.startswith("[")):
@@ -293,8 +294,23 @@ def find_json_value(text: str) -> Any | None:
             value, _ = decoder.raw_decode(candidate)
         except json.JSONDecodeError:
             continue
-        return value
-    return None
+        values.append(value)
+    if values:
+        return values
+    stripped = clean.strip()
+    if not stripped:
+        return []
+    try:
+        return [json.loads(stripped)]
+    except json.JSONDecodeError:
+        return []
+
+
+def find_json_value(text: str) -> Any | None:
+    values = find_json_values(text)
+    if not values:
+        return None
+    return values[0]
 
 
 def extract_codex_session_id(output: str) -> str | None:
@@ -433,6 +449,15 @@ def extract_assistant_summary(payload: Any) -> str | None:
     return normalize_summary(collected[-1])
 
 
+def extract_opencode_summary_from_output(text: str) -> str | None:
+    latest_summary: str | None = None
+    for payload in find_json_values(text):
+        summary = extract_assistant_summary(payload)
+        if summary:
+            latest_summary = summary
+    return latest_summary
+
+
 def resolve_opencode_session_id(cwd: Path, current_session_id: str | None, logger: Logger = default_logger) -> str | None:
     result = run_command(
         ["opencode", "session", "list", "--format", "json", "--max-count", "1"],
@@ -453,8 +478,7 @@ def export_opencode_summary(session_id: str, cwd: Path, logger: Logger = default
     result = run_command(command, cwd, check=False, logger=logger)
     if result.returncode != 0:
         raise LoopError(command_error(command, result))
-    payload = find_json_value(result.stdout)
-    summary = extract_assistant_summary(payload)
+    summary = extract_opencode_summary_from_output(result.stdout)
     if summary is None:
         raise LoopError("Unable to extract the final assistant reply from opencode export")
     return summary
