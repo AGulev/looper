@@ -38,6 +38,7 @@ class LoopConfig:
     benchmark: Path
     iter_count: int
     prompt_text: str
+    prompt_path: Path | None
     session: str | None
 
 
@@ -76,7 +77,7 @@ class RunSummary:
 
 BenchmarkExecutor = Callable[[Path, Path], float]
 AgentExecutor = Callable[[str, str, Path, str | None], AgentResult]
-CommitExecutor = Callable[[Path, str], str | None]
+CommitExecutor = Callable[[Path, str, set[Path]], str | None]
 
 
 def positive_int(value: str) -> int:
@@ -106,13 +107,13 @@ def resolve_path(value: str, cwd: Path) -> Path:
     return path.resolve()
 
 
-def load_prompt_text(value: str, cwd: Path) -> str:
+def load_prompt_source(value: str, cwd: Path) -> tuple[str, Path | None]:
     candidate = resolve_path(value, cwd)
     if candidate.exists() and candidate.suffix == ".md":
-        return candidate.read_text(encoding="utf-8")
+        return candidate.read_text(encoding="utf-8"), candidate
     if Path(value).suffix == ".md":
         raise LoopError(f"Prompt file does not exist: {value}")
-    return value
+    return value, None
 
 
 def build_config(args: argparse.Namespace, cwd: Path) -> LoopConfig:
@@ -121,12 +122,13 @@ def build_config(args: argparse.Namespace, cwd: Path) -> LoopConfig:
         raise LoopError(f"Benchmark file does not exist: {args.benchmark}")
     if benchmark.suffix not in {".py", ".sh"}:
         raise LoopError("Benchmark must be a .py or .sh file")
-    prompt_text = load_prompt_text(args.prompt, cwd)
+    prompt_text, prompt_path = load_prompt_source(args.prompt, cwd)
     return LoopConfig(
         agent=args.agent,
         benchmark=benchmark,
         iter_count=args.iter_count,
         prompt_text=prompt_text,
+        prompt_path=prompt_path,
         session=args.session,
     )
 
@@ -500,8 +502,31 @@ def has_staged_changes(cwd: Path) -> bool:
     raise LoopError(command_error(["git", "diff", "--cached", "--quiet", "--exit-code"], result))
 
 
-def commit_all_changes(cwd: Path, summary: str) -> str | None:
-    run_command(["git", "add", "-A"], cwd)
+def as_repo_relative_path(path: Path, cwd: Path) -> str | None:
+    try:
+        return path.resolve().relative_to(cwd.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def build_commit_excluded_paths(cwd: Path, config: LoopConfig) -> set[Path]:
+    excluded = {
+        history_path(cwd, SUCCESS_FILE),
+        history_path(cwd, FAILURE_FILE),
+        config.benchmark,
+    }
+    if config.prompt_path is not None:
+        excluded.add(config.prompt_path)
+    return {path.resolve() for path in excluded}
+
+
+def commit_all_changes(cwd: Path, summary: str, excluded_paths: set[Path]) -> str | None:
+    command = ["git", "add", "-A", "--", "."]
+    for path in sorted(excluded_paths):
+        relative = as_repo_relative_path(path, cwd)
+        if relative:
+            command.append(f":(exclude){relative}")
+    run_command(command, cwd)
     if not has_staged_changes(cwd):
         return None
 
@@ -580,6 +605,7 @@ def run_loop(
     success_payload["records"].append(baseline_record)
     write_history(success_path, success_payload)
 
+    excluded_paths = build_commit_excluded_paths(cwd, config)
     active_session_id = config.session
     last_attempt_benchmark = baseline_value
 
@@ -614,7 +640,7 @@ def run_loop(
         if improved:
             success_payload["records"].append(record)
             write_history(success_path, success_payload)
-            commit_sha = commit_executor(cwd, agent_result.summary)
+            commit_sha = commit_executor(cwd, agent_result.summary, excluded_paths)
             if commit_sha is not None:
                 update_success_commit_sha(success_payload, success_path, run_id, attempt_index, commit_sha)
         else:

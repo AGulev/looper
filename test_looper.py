@@ -60,13 +60,16 @@ class LooperTests(unittest.TestCase):
         cwd = self.make_tempdir()
         prompt_file = self.write_file(cwd, "prompt.md", "# Prompt\n")
 
-        self.assertEqual(looper.load_prompt_text(str(prompt_file), cwd), "# Prompt\n")
+        prompt_text, prompt_path = looper.load_prompt_source(str(prompt_file), cwd)
+
+        self.assertEqual(prompt_text, "# Prompt\n")
+        self.assertEqual(prompt_path, prompt_file.resolve())
 
     def test_load_prompt_text_rejects_missing_markdown_file(self) -> None:
         cwd = self.make_tempdir()
 
         with self.assertRaises(looper.LoopError):
-            looper.load_prompt_text("missing.md", cwd)
+            looper.load_prompt_source("missing.md", cwd)
 
     def test_parse_args_rejects_invalid_agent(self) -> None:
         with self.assertRaises(SystemExit):
@@ -91,6 +94,7 @@ class LooperTests(unittest.TestCase):
             benchmark=benchmark,
             iter_count=1,
             prompt_text="Improve things.",
+            prompt_path=None,
             session="existing-session",
         )
 
@@ -100,7 +104,7 @@ class LooperTests(unittest.TestCase):
                 cwd,
                 benchmark_executor=lambda path, workdir: 1.0,
                 agent_executor=lambda agent, prompt, workdir, session: looper.AgentResult("session", "Summary."),
-                commit_executor=lambda workdir, summary: "sha",
+                commit_executor=lambda workdir, summary, excluded: "sha",
             )
 
     def test_run_loop_reuses_the_same_session_after_first_attempt(self) -> None:
@@ -111,6 +115,7 @@ class LooperTests(unittest.TestCase):
             benchmark=benchmark,
             iter_count=2,
             prompt_text="Make it faster.",
+            prompt_path=None,
             session=None,
         )
 
@@ -131,7 +136,7 @@ class LooperTests(unittest.TestCase):
             cwd,
             benchmark_executor=fake_benchmark,
             agent_executor=fake_agent,
-            commit_executor=lambda workdir, text: "sha-123",
+            commit_executor=lambda workdir, text, excluded: "sha-123",
         )
 
         self.assertEqual(seen_sessions, [None, "session-1"])
@@ -148,7 +153,7 @@ class LooperTests(unittest.TestCase):
     def test_commit_all_changes_returns_none_when_nothing_is_staged(self) -> None:
         cwd = self.make_git_repo()
 
-        sha = looper.commit_all_changes(cwd, "No-op commit. Nothing changed.")
+        sha = looper.commit_all_changes(cwd, "No-op commit. Nothing changed.", set())
 
         self.assertIsNone(sha)
 
@@ -156,7 +161,7 @@ class LooperTests(unittest.TestCase):
         cwd = self.make_git_repo()
         self.write_file(cwd, "feature.txt", "hello\n")
 
-        sha = looper.commit_all_changes(cwd, "Add a feature. Keep it simple.")
+        sha = looper.commit_all_changes(cwd, "Add a feature. Keep it simple.", set())
 
         self.assertIsNotNone(sha)
         head = subprocess.run(
@@ -168,14 +173,40 @@ class LooperTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(sha, head)
 
+    def test_commit_all_changes_skips_parameter_and_result_files(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        prompt = self.write_file(cwd, "prompt.md", "# Prompt\n")
+        success_path = self.write_file(cwd, looper.SUCCESS_FILE, "{}\n")
+        failure_path = self.write_file(cwd, looper.FAILURE_FILE, "{}\n")
+        self.write_file(cwd, "feature.txt", "hello\n")
+
+        sha = looper.commit_all_changes(
+            cwd,
+            "Add a feature. Keep it simple.",
+            {benchmark, prompt, success_path, failure_path},
+        )
+
+        self.assertIsNotNone(sha)
+        committed_files = subprocess.run(
+            ["git", "show", "--pretty=", "--name-only", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertEqual(committed_files, ["feature.txt"])
+
     def test_run_loop_success_creates_commit_and_records_sha(self) -> None:
         cwd = self.make_git_repo()
         benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        prompt_file = self.write_file(cwd, "prompt.md", "# Prompt\n")
         config = looper.LoopConfig(
             agent="codex",
             benchmark=benchmark,
             iter_count=1,
-            prompt_text="Make it faster.",
+            prompt_text=prompt_file.read_text(encoding="utf-8"),
+            prompt_path=prompt_file,
             session=None,
         )
         benchmark_values = deque([10.0, 8.0])
@@ -203,9 +234,17 @@ class LooperTests(unittest.TestCase):
         ).stdout.strip()
         successes = json.loads((cwd / looper.SUCCESS_FILE).read_text(encoding="utf-8"))
         success_record = successes["records"][-1]
+        committed_files = subprocess.run(
+            ["git", "show", "--pretty=", "--name-only", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
 
         self.assertEqual(summary.success_count, 1)
         self.assertEqual(success_record["commit_sha"], head)
+        self.assertEqual(committed_files, ["feature.txt"])
 
     def test_extract_codex_session_id(self) -> None:
         output = "\n".join(
