@@ -75,9 +75,10 @@ class RunSummary:
         return "\n".join(lines)
 
 
-BenchmarkExecutor = Callable[[Path, Path], float]
-AgentExecutor = Callable[[str, str, Path, str | None], AgentResult]
-CommitExecutor = Callable[[Path, str, set[Path]], str | None]
+BenchmarkExecutor = Callable[[Path, Path, Logger], float]
+AgentExecutor = Callable[[str, str, Path, str | None, Logger], AgentResult]
+CommitExecutor = Callable[[Path, str, set[Path], Logger], str | None]
+Logger = Callable[[str], None]
 
 
 def positive_int(value: str) -> int:
@@ -145,6 +146,19 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def default_logger(message: str) -> None:
+    print(f"[{now_iso()}] {message}", file=sys.stderr, flush=True)
+
+
+def log_multiline(logger: Logger, label: str, text: str) -> None:
+    if not text:
+        logger(f"{label}: <empty>")
+        return
+    logger(f"{label}:")
+    for line in text.rstrip().splitlines():
+        logger(f"  {line}")
+
+
 def command_error(command: Sequence[str], result: subprocess.CompletedProcess[str]) -> str:
     details = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
     return f"{shlex.join(command)} failed: {details}"
@@ -155,20 +169,26 @@ def run_command(
     cwd: Path,
     *,
     check: bool = True,
+    logger: Logger = default_logger,
 ) -> subprocess.CompletedProcess[str]:
+    logger(f"Running command: {shlex.join(command)}")
     result = subprocess.run(
         list(command),
         cwd=cwd,
         capture_output=True,
         text=True,
     )
+    logger(f"Command exit code: {result.returncode}")
+    log_multiline(logger, "Command stdout", result.stdout)
+    log_multiline(logger, "Command stderr", result.stderr)
     if check and result.returncode != 0:
         raise LoopError(command_error(command, result))
     return result
 
 
-def ensure_git_repo(cwd: Path) -> None:
-    result = run_command(["git", "rev-parse", "--is-inside-work-tree"], cwd, check=False)
+def ensure_git_repo(cwd: Path, logger: Logger = default_logger) -> None:
+    logger(f"Checking Git repository in {cwd}")
+    result = run_command(["git", "rev-parse", "--is-inside-work-tree"], cwd, check=False, logger=logger)
     if result.returncode != 0 or result.stdout.strip() != "true":
         raise LoopError("This script requires an existing Git repository")
 
@@ -177,8 +197,9 @@ def history_path(cwd: Path, filename: str) -> Path:
     return cwd / filename
 
 
-def load_history(path: Path) -> dict[str, Any]:
+def load_history(path: Path, logger: Logger = default_logger) -> dict[str, Any]:
     if not path.exists():
+        logger(f"History file {path.name} does not exist yet; starting with empty records")
         return {"schema_version": SCHEMA_VERSION, "records": []}
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("schema_version") != SCHEMA_VERSION:
@@ -186,10 +207,11 @@ def load_history(path: Path) -> dict[str, Any]:
     records = payload.get("records")
     if not isinstance(records, list):
         raise LoopError(f"Invalid records payload in {path.name}")
+    logger(f"Loaded {len(records)} records from {path.name}")
     return payload
 
 
-def write_history(path: Path, payload: dict[str, Any]) -> None:
+def write_history(path: Path, payload: dict[str, Any], logger: Logger = default_logger) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w",
@@ -201,6 +223,7 @@ def write_history(path: Path, payload: dict[str, Any]) -> None:
         handle.write("\n")
         temp_name = handle.name
     Path(temp_name).replace(path)
+    logger(f"Wrote {len(payload['records'])} records to {path.name}")
 
 
 def has_prior_attempts(success_payload: dict[str, Any], failure_payload: dict[str, Any]) -> bool:
@@ -218,7 +241,8 @@ def build_prompt(prompt_text: str, benchmark_value: float, session_id: str | Non
     return "\n\n".join(part for part in parts if part)
 
 
-def run_benchmark(benchmark_path: Path, cwd: Path) -> float:
+def run_benchmark(benchmark_path: Path, cwd: Path, logger: Logger = default_logger) -> float:
+    logger(f"Starting benchmark using {benchmark_path}")
     if benchmark_path.suffix == ".py":
         command = ["python3", str(benchmark_path)]
     elif benchmark_path.suffix == ".sh":
@@ -226,7 +250,7 @@ def run_benchmark(benchmark_path: Path, cwd: Path) -> float:
     else:
         raise LoopError("Benchmark must be a .py or .sh file")
 
-    result = run_command(command, cwd, check=False)
+    result = run_command(command, cwd, check=False, logger=logger)
     if result.returncode != 0:
         raise LoopError(command_error(command, result))
 
@@ -234,9 +258,11 @@ def run_benchmark(benchmark_path: Path, cwd: Path) -> float:
     if not output:
         raise LoopError("Benchmark did not output a numeric value")
     try:
-        return float(output)
+        value = float(output)
     except ValueError as exc:
         raise LoopError(f"Benchmark output is not numeric: {output}") from exc
+    logger(f"Benchmark numeric result: {format_number(value)}")
+    return value
 
 
 def parse_json_lines(text: str) -> list[dict[str, Any]]:
@@ -291,7 +317,9 @@ def read_summary_file(path: Path) -> str:
     return normalize_summary(path.read_text(encoding="utf-8"))
 
 
-def execute_codex(prompt: str, cwd: Path, session_id: str | None) -> AgentResult:
+def execute_codex(prompt: str, cwd: Path, session_id: str | None, logger: Logger = default_logger) -> AgentResult:
+    logger(f"Executing codex with session {session_id or 'new'}")
+    log_multiline(logger, "Agent prompt", prompt)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
         summary_path = Path(handle.name)
     try:
@@ -315,12 +343,15 @@ def execute_codex(prompt: str, cwd: Path, session_id: str | None) -> AgentResult
                 str(summary_path),
                 prompt,
             ]
-        result = run_command(command, cwd, check=False)
+        result = run_command(command, cwd, check=False, logger=logger)
         if result.returncode != 0:
             raise LoopError(command_error(command, result))
         summary = read_summary_file(summary_path)
+        resolved_session = extract_codex_session_id(result.stdout) or session_id
+        logger(f"Codex session after run: {resolved_session or 'none'}")
+        log_multiline(logger, "Agent summary", summary)
         return AgentResult(
-            session_id=extract_codex_session_id(result.stdout) or session_id,
+            session_id=resolved_session,
             summary=summary,
         )
     finally:
@@ -402,11 +433,12 @@ def extract_assistant_summary(payload: Any) -> str | None:
     return normalize_summary(collected[-1])
 
 
-def resolve_opencode_session_id(cwd: Path, current_session_id: str | None) -> str | None:
+def resolve_opencode_session_id(cwd: Path, current_session_id: str | None, logger: Logger = default_logger) -> str | None:
     result = run_command(
         ["opencode", "session", "list", "--format", "json", "--max-count", "1"],
         cwd,
         check=False,
+        logger=logger,
     )
     if result.returncode != 0:
         if current_session_id:
@@ -416,9 +448,9 @@ def resolve_opencode_session_id(cwd: Path, current_session_id: str | None) -> st
     return extract_session_id_from_listing(payload) or current_session_id
 
 
-def export_opencode_summary(session_id: str, cwd: Path) -> str:
+def export_opencode_summary(session_id: str, cwd: Path, logger: Logger = default_logger) -> str:
     command = ["opencode", "export", session_id]
-    result = run_command(command, cwd, check=False)
+    result = run_command(command, cwd, check=False, logger=logger)
     if result.returncode != 0:
         raise LoopError(command_error(command, result))
     payload = find_json_value(result.stdout)
@@ -428,27 +460,37 @@ def export_opencode_summary(session_id: str, cwd: Path) -> str:
     return summary
 
 
-def execute_opencode(prompt: str, cwd: Path, session_id: str | None) -> AgentResult:
+def execute_opencode(prompt: str, cwd: Path, session_id: str | None, logger: Logger = default_logger) -> AgentResult:
+    logger(f"Executing opencode with session {session_id or 'new'}")
+    log_multiline(logger, "Agent prompt", prompt)
     command = ["opencode", "run", "--format", "json", "--dir", str(cwd)]
     if session_id:
         command.extend(["--session", session_id])
     command.append(prompt)
-    result = run_command(command, cwd, check=False)
+    result = run_command(command, cwd, check=False, logger=logger)
     if result.returncode != 0:
         raise LoopError(command_error(command, result))
 
-    resolved_session_id = resolve_opencode_session_id(cwd, session_id)
+    resolved_session_id = resolve_opencode_session_id(cwd, session_id, logger=logger)
     if not resolved_session_id:
         raise LoopError("opencode did not return a session id")
-    summary = export_opencode_summary(resolved_session_id, cwd)
+    summary = export_opencode_summary(resolved_session_id, cwd, logger=logger)
+    logger(f"OpenCode session after run: {resolved_session_id}")
+    log_multiline(logger, "Agent summary", summary)
     return AgentResult(session_id=resolved_session_id, summary=summary)
 
 
-def execute_agent(agent: str, prompt: str, cwd: Path, session_id: str | None) -> AgentResult:
+def execute_agent(
+    agent: str,
+    prompt: str,
+    cwd: Path,
+    session_id: str | None,
+    logger: Logger = default_logger,
+) -> AgentResult:
     if agent == "codex":
-        return execute_codex(prompt, cwd, session_id)
+        return execute_codex(prompt, cwd, session_id, logger=logger)
     if agent == "opencode":
-        return execute_opencode(prompt, cwd, session_id)
+        return execute_opencode(prompt, cwd, session_id, logger=logger)
     raise LoopError(f"Unsupported agent: {agent}")
 
 
@@ -493,8 +535,8 @@ def build_record(
     return record
 
 
-def has_staged_changes(cwd: Path) -> bool:
-    result = run_command(["git", "diff", "--cached", "--quiet", "--exit-code"], cwd, check=False)
+def has_staged_changes(cwd: Path, logger: Logger = default_logger) -> bool:
+    result = run_command(["git", "diff", "--cached", "--quiet", "--exit-code"], cwd, check=False, logger=logger)
     if result.returncode == 0:
         return False
     if result.returncode == 1:
@@ -520,14 +562,22 @@ def build_commit_excluded_paths(cwd: Path, config: LoopConfig) -> set[Path]:
     return {path.resolve() for path in excluded}
 
 
-def commit_all_changes(cwd: Path, summary: str, excluded_paths: set[Path]) -> str | None:
+def commit_all_changes(
+    cwd: Path,
+    summary: str,
+    excluded_paths: set[Path],
+    logger: Logger = default_logger,
+) -> str | None:
     command = ["git", "add", "-A", "--", "."]
     for path in sorted(excluded_paths):
         relative = as_repo_relative_path(path, cwd)
         if relative:
             command.append(f":(exclude){relative}")
-    run_command(command, cwd)
-    if not has_staged_changes(cwd):
+    logger("Preparing Git commit for improved result")
+    logger(f"Excluded commit paths: {', '.join(sorted(path.name for path in excluded_paths))}")
+    run_command(command, cwd, logger=logger)
+    if not has_staged_changes(cwd, logger=logger):
+        logger("No staged changes remain after exclusions; skipping commit")
         return None
 
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
@@ -535,11 +585,12 @@ def commit_all_changes(cwd: Path, summary: str, excluded_paths: set[Path]) -> st
         handle.write("\n")
         message_path = Path(handle.name)
     try:
-        run_command(["git", "commit", "--file", str(message_path)], cwd)
+        run_command(["git", "commit", "--file", str(message_path)], cwd, logger=logger)
     finally:
         message_path.unlink(missing_ok=True)
 
-    result = run_command(["git", "rev-parse", "HEAD"], cwd)
+    result = run_command(["git", "rev-parse", "HEAD"], cwd, logger=logger)
+    logger(f"Created commit {result.stdout.strip()}")
     return result.stdout.strip()
 
 
@@ -576,19 +627,27 @@ def run_loop(
     benchmark_executor: BenchmarkExecutor = run_benchmark,
     agent_executor: AgentExecutor = execute_agent,
     commit_executor: CommitExecutor = commit_all_changes,
+    logger: Logger = default_logger,
 ) -> RunSummary:
-    ensure_git_repo(cwd)
+    logger(f"Starting looper in {cwd}")
+    logger(
+        "Configuration: "
+        f"agent={config.agent}, benchmark={config.benchmark}, iter_count={config.iter_count}, "
+        f"prompt_path={config.prompt_path or 'inline'}, session={config.session or 'none'}"
+    )
+    ensure_git_repo(cwd, logger=logger)
 
     success_path = history_path(cwd, SUCCESS_FILE)
     failure_path = history_path(cwd, FAILURE_FILE)
-    success_payload = load_history(success_path)
-    failure_payload = load_history(failure_path)
+    success_payload = load_history(success_path, logger=logger)
+    failure_payload = load_history(failure_path, logger=logger)
 
     if config.session and not has_prior_attempts(success_payload, failure_payload):
         raise LoopError("-session can only be used when prior attempts already exist")
 
     run_id = uuid.uuid4().hex
-    baseline_value = benchmark_executor(config.benchmark, cwd)
+    logger(f"Generated run id {run_id}")
+    baseline_value = benchmark_executor(config.benchmark, cwd, logger=logger)
     baseline_record = build_record(
         run_id=run_id,
         attempt_index=0,
@@ -603,24 +662,34 @@ def run_loop(
         delta_percent=0.0,
     )
     success_payload["records"].append(baseline_record)
-    write_history(success_path, success_payload)
+    write_history(success_path, success_payload, logger=logger)
+    logger(f"Baseline benchmark recorded: {format_number(baseline_value)}")
 
     excluded_paths = build_commit_excluded_paths(cwd, config)
     active_session_id = config.session
     last_attempt_benchmark = baseline_value
 
     for attempt_index in range(1, config.iter_count + 1):
+        logger(f"Starting iteration {attempt_index} of {config.iter_count}")
         prompt = build_prompt(config.prompt_text, last_attempt_benchmark, active_session_id)
         session_in = active_session_id
-        agent_result = agent_executor(config.agent, prompt, cwd, session_in)
+        agent_result = agent_executor(config.agent, prompt, cwd, session_in, logger=logger)
         session_out = agent_result.session_id or session_in
         if session_in is None and session_out is None:
             raise LoopError("The first agent run did not return a reusable session id")
 
-        benchmark_value = benchmark_executor(config.benchmark, cwd)
+        benchmark_value = benchmark_executor(config.benchmark, cwd, logger=logger)
         previous_best = latest_success_value(success_payload, run_id)
         delta_abs, delta_percent = compute_delta(benchmark_value, previous_best)
         improved = benchmark_value < previous_best
+        logger(
+            "Benchmark comparison: "
+            f"previous_best={format_number(previous_best)}, "
+            f"current={format_number(benchmark_value)}, "
+            f"delta_abs={format_number(delta_abs)}, "
+            f"delta_percent={format_number(delta_percent)}%, "
+            f"improved={'yes' if improved else 'no'}"
+        )
 
         record = build_record(
             run_id=run_id,
@@ -639,16 +708,22 @@ def run_loop(
 
         if improved:
             success_payload["records"].append(record)
-            write_history(success_path, success_payload)
-            commit_sha = commit_executor(cwd, agent_result.summary, excluded_paths)
+            write_history(success_path, success_payload, logger=logger)
+            logger("Improved benchmark detected; attempting commit")
+            commit_sha = commit_executor(cwd, agent_result.summary, excluded_paths, logger=logger)
             if commit_sha is not None:
                 update_success_commit_sha(success_payload, success_path, run_id, attempt_index, commit_sha)
+                logger(f"Stored commit SHA on success record: {commit_sha}")
+            else:
+                logger("Improvement recorded without commit because no eligible file changes were staged")
         else:
             failure_payload["records"].append(record)
-            write_history(failure_path, failure_payload)
+            write_history(failure_path, failure_payload, logger=logger)
+            logger("No improvement; recorded failure entry")
 
         active_session_id = session_out
         last_attempt_benchmark = benchmark_value
+        logger(f"Iteration {attempt_index} complete; active session is {active_session_id or 'none'}")
 
     run_successes = [
         record
@@ -662,7 +737,7 @@ def run_loop(
     ]
     best_value = latest_success_value(success_payload, run_id)
     total_abs, total_percent = compute_delta(best_value, baseline_value)
-    return RunSummary(
+    summary = RunSummary(
         run_id=run_id,
         success_count=len(run_successes),
         failure_count=len(run_failures),
@@ -672,6 +747,8 @@ def run_loop(
         total_improvement_abs=total_abs,
         total_improvement_percent=total_percent,
     )
+    log_multiline(logger, "Final summary", summary.to_text())
+    return summary
 
 
 def main(argv: Sequence[str] | None = None) -> int:
