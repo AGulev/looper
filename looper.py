@@ -150,6 +150,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "-session",
         help="Optional existing agent session id to continue from. Valid only when prior attempts already exist.",
     )
+    if argv is not None and len(argv) == 0:
+        parser.print_help()
+        raise SystemExit(1)
     return parser.parse_args(argv)
 
 
@@ -1008,7 +1011,8 @@ def run_loop(
 def main(argv: Sequence[str] | None = None) -> int:
     cwd = Path.cwd()
     try:
-        args = parse_args(argv)
+        cli_args = list(argv) if argv is not None else sys.argv[1:]
+        args = parse_args(cli_args)
         config = build_config(args, cwd)
         summary = run_loop(config, cwd)
     except LoopError as exc:
