@@ -102,9 +102,10 @@ class LooperTests(unittest.TestCase):
             looper.run_loop(
                 config,
                 cwd,
-                benchmark_executor=lambda path, workdir: 1.0,
-                agent_executor=lambda agent, prompt, workdir, session: looper.AgentResult("session", "Summary."),
-                commit_executor=lambda workdir, summary, excluded: "sha",
+                benchmark_executor=lambda path, workdir, logger: 1.0,
+                agent_executor=lambda agent, prompt, workdir, session, logger: looper.AgentResult("session", "Summary."),
+                commit_executor=lambda workdir, summary, excluded, logger: "sha",
+                logger=lambda message: None,
             )
 
     def test_run_loop_reuses_the_same_session_after_first_attempt(self) -> None:
@@ -123,10 +124,16 @@ class LooperTests(unittest.TestCase):
         seen_sessions: list[str | None] = []
         prompts: list[str] = []
 
-        def fake_benchmark(path: Path, workdir: Path) -> float:
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> float:
             return benchmark_values.popleft()
 
-        def fake_agent(agent: str, prompt: str, workdir: Path, session: str | None) -> looper.AgentResult:
+        def fake_agent(
+            agent: str,
+            prompt: str,
+            workdir: Path,
+            session: str | None,
+            logger: looper.Logger,
+        ) -> looper.AgentResult:
             seen_sessions.append(session)
             prompts.append(prompt)
             return looper.AgentResult("session-1", "Improved the code path. Left the benchmark cleaner.")
@@ -136,7 +143,8 @@ class LooperTests(unittest.TestCase):
             cwd,
             benchmark_executor=fake_benchmark,
             agent_executor=fake_agent,
-            commit_executor=lambda workdir, text, excluded: "sha-123",
+            commit_executor=lambda workdir, text, excluded, logger: "sha-123",
+            logger=lambda message: None,
         )
 
         self.assertEqual(seen_sessions, [None, "session-1"])
@@ -153,7 +161,7 @@ class LooperTests(unittest.TestCase):
     def test_commit_all_changes_returns_none_when_nothing_is_staged(self) -> None:
         cwd = self.make_git_repo()
 
-        sha = looper.commit_all_changes(cwd, "No-op commit. Nothing changed.", set())
+        sha = looper.commit_all_changes(cwd, "No-op commit. Nothing changed.", set(), logger=lambda message: None)
 
         self.assertIsNone(sha)
 
@@ -161,7 +169,7 @@ class LooperTests(unittest.TestCase):
         cwd = self.make_git_repo()
         self.write_file(cwd, "feature.txt", "hello\n")
 
-        sha = looper.commit_all_changes(cwd, "Add a feature. Keep it simple.", set())
+        sha = looper.commit_all_changes(cwd, "Add a feature. Keep it simple.", set(), logger=lambda message: None)
 
         self.assertIsNotNone(sha)
         head = subprocess.run(
@@ -185,6 +193,7 @@ class LooperTests(unittest.TestCase):
             cwd,
             "Add a feature. Keep it simple.",
             {benchmark, prompt, success_path, failure_path},
+            logger=lambda message: None,
         )
 
         self.assertIsNotNone(sha)
@@ -211,10 +220,16 @@ class LooperTests(unittest.TestCase):
         )
         benchmark_values = deque([10.0, 8.0])
 
-        def fake_benchmark(path: Path, workdir: Path) -> float:
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> float:
             return benchmark_values.popleft()
 
-        def fake_agent(agent: str, prompt: str, workdir: Path, session: str | None) -> looper.AgentResult:
+        def fake_agent(
+            agent: str,
+            prompt: str,
+            workdir: Path,
+            session: str | None,
+            logger: looper.Logger,
+        ) -> looper.AgentResult:
             self.write_file(workdir, "feature.txt", "optimized\n")
             return looper.AgentResult("session-1", "Optimized the hot path. Reduced the benchmark.")
 
@@ -223,6 +238,7 @@ class LooperTests(unittest.TestCase):
             cwd,
             benchmark_executor=fake_benchmark,
             agent_executor=fake_agent,
+            logger=lambda message: None,
         )
 
         head = subprocess.run(
@@ -245,6 +261,50 @@ class LooperTests(unittest.TestCase):
         self.assertEqual(summary.success_count, 1)
         self.assertEqual(success_record["commit_sha"], head)
         self.assertEqual(committed_files, ["feature.txt"])
+
+    def test_run_loop_logs_key_steps(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        config = looper.LoopConfig(
+            agent="codex",
+            benchmark=benchmark,
+            iter_count=1,
+            prompt_text="Make it faster.",
+            prompt_path=None,
+            session=None,
+        )
+        benchmark_values = deque([10.0, 8.0])
+        messages: list[str] = []
+
+        def fake_benchmark(path: Path, workdir: Path, logger: looper.Logger) -> float:
+            logger(f"fake benchmark returning {benchmark_values[0]}")
+            return benchmark_values.popleft()
+
+        def fake_agent(
+            agent: str,
+            prompt: str,
+            workdir: Path,
+            session: str | None,
+            logger: looper.Logger,
+        ) -> looper.AgentResult:
+            logger("fake agent ran")
+            return looper.AgentResult("session-1", "Optimized the hot path. Reduced the benchmark.")
+
+        looper.run_loop(
+            config,
+            cwd,
+            benchmark_executor=fake_benchmark,
+            agent_executor=fake_agent,
+            commit_executor=lambda workdir, text, excluded, logger: None,
+            logger=messages.append,
+        )
+
+        joined = "\n".join(messages)
+        self.assertIn("Starting looper", joined)
+        self.assertIn("Starting iteration 1 of 1", joined)
+        self.assertIn("fake agent ran", joined)
+        self.assertIn("Benchmark comparison:", joined)
+        self.assertIn("Final summary:", joined)
 
     def test_extract_codex_session_id(self) -> None:
         output = "\n".join(
