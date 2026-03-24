@@ -111,12 +111,45 @@ def positive_int(value: str) -> int:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run a benchmark-driven agent loop.")
-    parser.add_argument("-agent", required=True, choices=("codex", "opencode"))
-    parser.add_argument("-benchmark", required=True)
-    parser.add_argument("-iter-count", required=True, type=positive_int)
-    parser.add_argument("-prompt", required=True)
-    parser.add_argument("-session")
+    parser = argparse.ArgumentParser(
+        description="Run a benchmark-driven agent loop.",
+        epilog=(
+            "Benchmark contract: the benchmark must be a .py or .sh file. "
+            "On success it should print a single numeric value to stdout, where smaller is better. "
+            "If it prints non-numeric text or exits non-zero, looper treats that as a benchmark error "
+            "and asks the agent to fix it."
+        ),
+    )
+    parser.add_argument(
+        "-agent",
+        required=True,
+        choices=("codex", "opencode"),
+        help="Agent CLI to run for each iteration.",
+    )
+    parser.add_argument(
+        "-benchmark",
+        required=True,
+        help=(
+            "Path to a .py or .sh benchmark script. It must print one number to stdout when the "
+            "benchmark is healthy. Smaller numbers are better. Any text output or non-zero exit "
+            "is treated as a benchmark error that the agent should fix."
+        ),
+    )
+    parser.add_argument(
+        "-iter-count",
+        required=True,
+        type=positive_int,
+        help="How many main loop iterations to run in this invocation.",
+    )
+    parser.add_argument(
+        "-prompt",
+        required=True,
+        help="Either inline prompt text or a path to a .md file whose contents will be used as the prompt.",
+    )
+    parser.add_argument(
+        "-session",
+        help="Optional existing agent session id to continue from. Valid only when prior attempts already exist.",
+    )
     return parser.parse_args(argv)
 
 
