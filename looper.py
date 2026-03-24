@@ -75,10 +75,10 @@ class RunSummary:
         return "\n".join(lines)
 
 
+Logger = Callable[[str], None]
 BenchmarkExecutor = Callable[[Path, Path, Logger], float]
 AgentExecutor = Callable[[str, str, Path, str | None, Logger], AgentResult]
 CommitExecutor = Callable[[Path, str, set[Path], Logger], str | None]
-Logger = Callable[[str], None]
 
 
 def positive_int(value: str) -> int:
