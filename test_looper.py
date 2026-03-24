@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from collections import deque
+from pathlib import Path
+
+import looper
+
+
+class LooperTests(unittest.TestCase):
+    def make_tempdir(self) -> Path:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        return Path(tempdir.name)
+
+    def make_git_repo(self) -> Path:
+        cwd = self.make_tempdir()
+        subprocess.run(["git", "init"], cwd=cwd, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=cwd, check=True, capture_output=True, text=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return cwd
+
+    def write_file(self, cwd: Path, name: str, content: str) -> Path:
+        path = cwd / name
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_run_benchmark_with_python_script(self) -> None:
+        cwd = self.make_tempdir()
+        benchmark = self.write_file(cwd, "bench.py", "print('12.5')\n")
+
+        result = looper.run_benchmark(benchmark, cwd)
+
+        self.assertEqual(result, 12.5)
+
+    def test_run_benchmark_rejects_non_numeric_output(self) -> None:
+        cwd = self.make_tempdir()
+        benchmark = self.write_file(cwd, "bench.py", "print('slow')\n")
+
+        with self.assertRaises(looper.LoopError):
+            looper.run_benchmark(benchmark, cwd)
+
+    def test_run_benchmark_rejects_non_zero_exit(self) -> None:
+        cwd = self.make_tempdir()
+        benchmark = self.write_file(cwd, "bench.sh", "echo 12\nexit 4\n")
+
+        with self.assertRaises(looper.LoopError):
+            looper.run_benchmark(benchmark, cwd)
+
+    def test_load_prompt_text_reads_markdown_file(self) -> None:
+        cwd = self.make_tempdir()
+        prompt_file = self.write_file(cwd, "prompt.md", "# Prompt\n")
+
+        self.assertEqual(looper.load_prompt_text(str(prompt_file), cwd), "# Prompt\n")
+
+    def test_load_prompt_text_rejects_missing_markdown_file(self) -> None:
+        cwd = self.make_tempdir()
+
+        with self.assertRaises(looper.LoopError):
+            looper.load_prompt_text("missing.md", cwd)
+
+    def test_parse_args_rejects_invalid_agent(self) -> None:
+        with self.assertRaises(SystemExit):
+            looper.parse_args(
+                [
+                    "-agent",
+                    "invalid",
+                    "-benchmark",
+                    "bench.py",
+                    "-iter-count",
+                    "1",
+                    "-prompt",
+                    "hi",
+                ]
+            )
+
+    def test_run_loop_requires_prior_attempts_for_session(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        config = looper.LoopConfig(
+            agent="codex",
+            benchmark=benchmark,
+            iter_count=1,
+            prompt_text="Improve things.",
+            session="existing-session",
+        )
+
+        with self.assertRaises(looper.LoopError):
+            looper.run_loop(
+                config,
+                cwd,
+                benchmark_executor=lambda path, workdir: 1.0,
+                agent_executor=lambda agent, prompt, workdir, session: looper.AgentResult("session", "Summary."),
+                commit_executor=lambda workdir, summary: "sha",
+            )
+
+    def test_run_loop_reuses_the_same_session_after_first_attempt(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        config = looper.LoopConfig(
+            agent="codex",
+            benchmark=benchmark,
+            iter_count=2,
+            prompt_text="Make it faster.",
+            session=None,
+        )
+
+        benchmark_values = deque([10.0, 12.0, 8.0])
+        seen_sessions: list[str | None] = []
+        prompts: list[str] = []
+
+        def fake_benchmark(path: Path, workdir: Path) -> float:
+            return benchmark_values.popleft()
+
+        def fake_agent(agent: str, prompt: str, workdir: Path, session: str | None) -> looper.AgentResult:
+            seen_sessions.append(session)
+            prompts.append(prompt)
+            return looper.AgentResult("session-1", "Improved the code path. Left the benchmark cleaner.")
+
+        summary = looper.run_loop(
+            config,
+            cwd,
+            benchmark_executor=fake_benchmark,
+            agent_executor=fake_agent,
+            commit_executor=lambda workdir, text: "sha-123",
+        )
+
+        self.assertEqual(seen_sessions, [None, "session-1"])
+        self.assertIn("The result for this attempt is 12", prompts[1])
+        self.assertEqual(summary.success_count, 1)
+        self.assertEqual(summary.failure_count, 1)
+        self.assertEqual(summary.current_session_id, "session-1")
+
+        successes = json.loads((cwd / looper.SUCCESS_FILE).read_text(encoding="utf-8"))
+        failures = json.loads((cwd / looper.FAILURE_FILE).read_text(encoding="utf-8"))
+        self.assertEqual([record["status"] for record in successes["records"]], ["baseline", "success"])
+        self.assertEqual([record["status"] for record in failures["records"]], ["failure"])
+
+    def test_commit_all_changes_returns_none_when_nothing_is_staged(self) -> None:
+        cwd = self.make_git_repo()
+
+        sha = looper.commit_all_changes(cwd, "No-op commit. Nothing changed.")
+
+        self.assertIsNone(sha)
+
+    def test_commit_all_changes_creates_commit(self) -> None:
+        cwd = self.make_git_repo()
+        self.write_file(cwd, "feature.txt", "hello\n")
+
+        sha = looper.commit_all_changes(cwd, "Add a feature. Keep it simple.")
+
+        self.assertIsNotNone(sha)
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(sha, head)
+
+    def test_run_loop_success_creates_commit_and_records_sha(self) -> None:
+        cwd = self.make_git_repo()
+        benchmark = self.write_file(cwd, "bench.py", "print('1')\n")
+        config = looper.LoopConfig(
+            agent="codex",
+            benchmark=benchmark,
+            iter_count=1,
+            prompt_text="Make it faster.",
+            session=None,
+        )
+        benchmark_values = deque([10.0, 8.0])
+
+        def fake_benchmark(path: Path, workdir: Path) -> float:
+            return benchmark_values.popleft()
+
+        def fake_agent(agent: str, prompt: str, workdir: Path, session: str | None) -> looper.AgentResult:
+            self.write_file(workdir, "feature.txt", "optimized\n")
+            return looper.AgentResult("session-1", "Optimized the hot path. Reduced the benchmark.")
+
+        summary = looper.run_loop(
+            config,
+            cwd,
+            benchmark_executor=fake_benchmark,
+            agent_executor=fake_agent,
+        )
+
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        successes = json.loads((cwd / looper.SUCCESS_FILE).read_text(encoding="utf-8"))
+        success_record = successes["records"][-1]
+
+        self.assertEqual(summary.success_count, 1)
+        self.assertEqual(success_record["commit_sha"], head)
+
+    def test_extract_codex_session_id(self) -> None:
+        output = "\n".join(
+            [
+                "warning line",
+                '{"type":"thread.started","thread_id":"abc-123"}',
+                '{"type":"turn.started"}',
+            ]
+        )
+
+        self.assertEqual(looper.extract_codex_session_id(output), "abc-123")
+
+    def test_extract_assistant_summary(self) -> None:
+        payload = {
+            "messages": [
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [{"type": "text", "text": "First summary. Second sentence."}],
+                }
+            ]
+        }
+
+        self.assertEqual(looper.extract_assistant_summary(payload), "First summary. Second sentence.")
+
+
+if __name__ == "__main__":
+    unittest.main()
