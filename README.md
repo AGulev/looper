@@ -1,5 +1,7 @@
 # Looper
 
+<img width="1363" height="531" alt="Image" src="https://github.com/user-attachments/assets/2fadec23-7f18-4462-95eb-5d3b2778cccd" />
+
 Looper is a benchmark-driven agent loop for `codex` or `opencode`. It runs a benchmark, asks the agent to improve the project, measures the result, commits improvements, and reverts regressions.
 
 No Git branches are created by the script. The "branches" in the flow are decision branches inside the loop: success, failure, and benchmark-error recovery.
