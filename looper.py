@@ -490,6 +490,17 @@ def extract_text_from_parts(parts: Any) -> str:
     return "\n".join(piece.strip() for piece in text_parts if piece and piece.strip()).strip()
 
 
+def extract_text_from_message(node: dict[str, Any]) -> str:
+    if "parts" in node:
+        return extract_text_from_parts(node["parts"])
+    content = node.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return extract_text_from_parts(content)
+    return ""
+
+
 def is_assistant_message(node: dict[str, Any]) -> bool:
     candidates = [node]
     info = node.get("info")
@@ -503,6 +514,47 @@ def is_assistant_message(node: dict[str, Any]) -> bool:
         if candidate.get("type") in {"assistant", "assistant_message"}:
             return True
     return False
+
+
+def is_user_message(node: dict[str, Any]) -> bool:
+    candidates = [node]
+    info = node.get("info")
+    if isinstance(info, dict):
+        candidates.append(info)
+    for candidate in candidates:
+        if candidate.get("role") == "user":
+            return True
+        if candidate.get("kind") == "user":
+            return True
+        if candidate.get("type") in {"user", "user_message"}:
+            return True
+    return False
+
+
+def extract_latest_assistant_summary_from_messages(messages: Any) -> tuple[bool, str | None]:
+    if not isinstance(messages, list):
+        return False, None
+    message_nodes = [item for item in messages if isinstance(item, dict)]
+    if not message_nodes:
+        return True, None
+
+    last_user_index = -1
+    for index, node in enumerate(message_nodes):
+        if is_user_message(node):
+            last_user_index = index
+
+    latest_assistant: dict[str, Any] | None = None
+    for node in message_nodes[last_user_index + 1 :]:
+        if is_assistant_message(node):
+            latest_assistant = node
+
+    if latest_assistant is None:
+        return True, None
+
+    text = extract_text_from_message(latest_assistant)
+    if not text:
+        return True, None
+    return True, normalize_summary(text)
 
 
 def collect_assistant_messages(payload: Any, collected: list[str]) -> None:
@@ -519,6 +571,14 @@ def collect_assistant_messages(payload: Any, collected: list[str]) -> None:
 
 
 def extract_assistant_summary(payload: Any) -> str | None:
+    recognized, summary = extract_latest_assistant_summary_from_messages(payload)
+    if recognized:
+        return summary
+    if isinstance(payload, dict) and "messages" in payload:
+        recognized, summary = extract_latest_assistant_summary_from_messages(payload["messages"])
+        if recognized:
+            return summary
+
     collected: list[str] = []
     collect_assistant_messages(payload, collected)
     if not collected:
@@ -527,6 +587,15 @@ def extract_assistant_summary(payload: Any) -> str | None:
 
 
 def extract_opencode_summary_from_output(text: str) -> str | None:
+    for payload in find_json_values(text):
+        recognized, summary = extract_latest_assistant_summary_from_messages(payload)
+        if recognized:
+            return summary
+        if isinstance(payload, dict) and "messages" in payload:
+            recognized, summary = extract_latest_assistant_summary_from_messages(payload["messages"])
+            if recognized:
+                return summary
+
     latest_summary: str | None = None
     for payload in find_json_values(text):
         summary = extract_assistant_summary(payload)
@@ -536,6 +605,9 @@ def extract_opencode_summary_from_output(text: str) -> str | None:
 
 
 def resolve_opencode_session_id(cwd: Path, current_session_id: str | None, logger: Logger = default_logger) -> str | None:
+    if current_session_id:
+        logger(f"Reusing existing opencode session id: {current_session_id}")
+        return current_session_id
     result = run_command(
         ["opencode", "session", "list", "--format", "json", "--max-count", "1"],
         cwd,

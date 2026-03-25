@@ -487,6 +487,89 @@ class LooperTests(unittest.TestCase):
             "I updated `result.md` with generated ASCII content sized to stay within the requested 1 to 1000 symbol range. I did not run any tests.",
         )
 
+    def test_extract_opencode_summary_from_output_uses_latest_attempt_only(self) -> None:
+        payload = {
+            "messages": [
+                {
+                    "info": {"role": "user"},
+                    "parts": [{"type": "text", "text": "first prompt"}],
+                },
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [{"type": "text", "text": "Old summary. Previous attempt only."}],
+                },
+                {
+                    "info": {"role": "user"},
+                    "parts": [{"type": "text", "text": "second prompt"}],
+                },
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [{"type": "text", "text": "New summary. Latest attempt only."}],
+                },
+            ]
+        }
+        output = '\n'.join(
+            [
+                "noise line",
+                json.dumps(payload, indent=2),
+            ]
+        )
+
+        summary = looper.extract_opencode_summary_from_output(output)
+
+        self.assertEqual(summary, "New summary. Latest attempt only.")
+
+    def test_extract_opencode_summary_from_output_does_not_fall_back_to_older_attempt(self) -> None:
+        payload = {
+            "messages": [
+                {
+                    "info": {"role": "user"},
+                    "parts": [{"type": "text", "text": "first prompt"}],
+                },
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [{"type": "text", "text": "Old summary. Previous attempt only."}],
+                },
+                {
+                    "info": {"role": "user"},
+                    "parts": [{"type": "text", "text": "second prompt"}],
+                },
+                {
+                    "info": {"role": "assistant"},
+                    "parts": [
+                        {"type": "step-start"},
+                        {"type": "tool", "tool": "read"},
+                        {"type": "step-finish"},
+                    ],
+                },
+            ]
+        }
+        output = json.dumps(payload, indent=2)
+
+        summary = looper.extract_opencode_summary_from_output(output)
+
+        self.assertIsNone(summary)
+
+    def test_resolve_opencode_session_id_keeps_current_session(self) -> None:
+        messages: list[str] = []
+
+        original_run_command = looper.run_command
+        try:
+            def unexpected_run_command(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+                raise AssertionError("run_command should not be called when a session id is already known")
+
+            looper.run_command = unexpected_run_command  # type: ignore[assignment]
+            session_id = looper.resolve_opencode_session_id(
+                Path("/tmp"),
+                "existing-session",
+                logger=messages.append,
+            )
+        finally:
+            looper.run_command = original_run_command
+
+        self.assertEqual(session_id, "existing-session")
+        self.assertTrue(any("existing-session" in message for message in messages))
+
 
 if __name__ == "__main__":
     unittest.main()
